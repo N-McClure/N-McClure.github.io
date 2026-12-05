@@ -1,5 +1,37 @@
 [
   {
+    "slug": "flare-ctf-week-2-booby-traps",
+    "title": "Flare Holiday CTF 2026 - Week 2 : Booby Traps",
+    "date": "December 2, 2026",
+    "image":"blog-posts/media/ctf_banner.png",
+    "preview": "Adetailed writeup going over how I rebuilt a docker image and analyzed it layer for layer to solve Week 2's challenges for Flare's Holiday CTF 2026.",
+    "tags": [
+      "Flare",
+      "CTF",
+      "Digital Forensics",
+      "Steganography",
+      "Writeup"
+    ],
+    "author": "Nick McClure",
+    "content": ""
+  },
+  {
+    "slug": "breaking-down-and-reverse-engineering-psag-agent",
+    "title": "School Resource Or Hidden RAT - Breaking Down PSAG Agent",
+    "date": "November 30, 2026",
+    "image": "blog-posts/media/code.jpg",
+    "preview": "A technical incident and malware analysis tracing a malicious blog redirect, fake Cloudflare verification, multi-stage PowerShell loader, and PSAG-Agent RAT.",
+    "tags": [
+      "ISS",
+      "ISSessions",
+      "Analysis",
+      "Reverse Engineering",
+      "Threat Intelligence"
+    ],
+    "author":"Nick McClure",
+    "content": "blog-posts/breaking-down-and-reverse-engineering-psag-agent.html"
+  },
+  {
     "slug": "flare-ctf-week-1-not-under-the-mat",
     "title": "Flare Holiday CTF 2026 - Week 1 : Not Under The Mat",
     "date": "November 24, 2026",

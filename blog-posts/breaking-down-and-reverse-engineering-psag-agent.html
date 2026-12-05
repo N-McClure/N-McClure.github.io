@@ -1,0 +1,630 @@
+<!DOCTYPE html>
+
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<meta content="A technical incident and malware analysis tracing a malicious blog redirect, fake Cloudflare verification, multi-stage PowerShell loader, and PSAG-Agent RAT." name="description"/>
+<title>From a Blog Redirect to PSAG-Agent | Security Writeup</title>
+<style>
+
+</style>
+</head>
+<body>
+<div class="eyebrow">Incident Response // Malware Analysis</div>
+<h1>From a Blog Redirect to <span class="accent">PSAG-Agent</span></h1>
+<p class="subtitle">
+      Tracing a malicious browser redirect from a fake Cloudflare verification page,
+      through a multi-stage script loader, and into the reverse engineering of a
+      command-and-control capable Windows agent.
+    </p>
+<div class="meta">
+<span><strong>Incident:</strong> November 16, 2026</span>
+<span><strong>Presentation:</strong> November 30, 2026</span>
+<span><strong>Researchers:</strong> Nicholas McClure &amp; Conrad Fitzgerald</span>
+<span><strong>Focus:</strong> Threat Intelligence / Dynamic &amp; Static Analysis</span>
+</div>
+<div class="hero-links">
+<a class="primary" href="https://any.run/report/1e10bbbb-96dd-4898-b801-b271aa0f4f56/summary/html" rel="noopener" target="_blank">Open ANY.RUN Report</a>
+<a href="https://www.youtube.com/watch?v=5Eu3XIIJbho&amp;t=2238s" rel="noopener" target="_blank">Watch Presentation</a>
+</div>
+</header>
+<main class="page content-grid wrapping">
+
+<article class="blog-article">
+<section id="overview">
+<span class="section-number">00 // Overview</span>
+<h2>What started as a research link became a malware investigation</h2>
+<p>
+          This investigation began with a student attempting to access an educational
+          article about buffer overflow vulnerabilities. Instead of receiving the
+          expected blog content, the browser was redirected to a page imitating a
+          Cloudflare human-verification challenge. The page then attempted to persuade
+          the visitor to execute a command copied to the clipboard.
+        </p>
+<p>
+          That interaction is important because the observed chain did not depend on
+          exploiting a browser vulnerability. It depended on convincing the user to
+          launch the next stage themselves. The investigation moved from documenting
+          the initial incident, to safely examining the page and its downloaded
+          material, to dynamic analysis in ANY.RUN, and finally to reverse engineering
+          the Windows payload identified in the presentation as <code>PSAG-Agent</code>.
+        </p>
+<div class="callout">
+<p><strong>Core finding:</strong> The attack shifted execution away from the
+          browser and into trusted Windows utilities. The fake verification page was
+          the delivery mechanism; the user's execution of the clipboard command was
+          the critical transition from a suspicious webpage to host-level activity.</p>
+</div>
+<div class="flow">
+<div class="flow-step"><span class="num">01 / LURE</span><strong>Fake verification</strong><small>Cloudflare-style challenge</small></div>
+<div class="flow-step"><span class="num">02 / EXECUTION</span><strong>Clipboard command</strong><small>Run dialog / shell prompt</small></div>
+<div class="flow-step"><span class="num">03 / LOADER</span><strong>Batch + PowerShell</strong><small>Obfuscation and decoys</small></div>
+<div class="flow-step"><span class="num">04 / DELIVERY</span><strong>Second domain</strong><small>Encoded payload retrieval</small></div>
+<div class="flow-step"><span class="num">05 / PAYLOAD</span><strong>PSAG-Agent</strong><small>Windows agent and C2</small></div>
+</div>
+</section>
+<section id="incident">
+<span class="section-number">01 // Initial Incident</span>
+<h2>The November 16th browser redirect</h2>
+<p>
+          On the evening of Monday, November 16, 2026, student Erik Stiefeling was
+          working on the third assignment for <strong>Software Engineering &amp; Secure
+          Software Development (SYST45713)</strong>. As part of the assignment, he
+          followed a provided link to an article discussing buffer overflow attacks:
+        </p>
+<div class="callout info">
+<p><strong>Original destination:</strong><br/>
+<a href="https://www.coengoedegebure.com/buffer-overflow-attacks-explained" rel="noopener" target="_blank">coengoedegebure.com/buffer-overflow-attacks-explained</a></p>
+</div>
+<p>
+          The page opened in Google Chrome, but rather than displaying the expected
+          article, the browser was redirected to a page presenting a Cloudflare-style
+          verification challenge. The page displayed a checkbox asking the visitor to
+          verify that they were human.
+        </p>
+<p>
+          After the checkbox was selected, a file named <code>cookies.txt</code> was
+          automatically downloaded. The page then changed and displayed instructions
+          telling the visitor to open a command interface and paste the contents of
+          the clipboard before pressing Enter. The accompanying presentation describes
+          this interaction as using the Windows <code>Win + R</code> Run dialog.
+          The original incident notes describe it as opening the terminal. In either
+          description, the important behaviour was the same: the page was attempting
+          to get the visitor to execute attacker-supplied clipboard content.
+        </p>
+<p>
+          Erik recognized that a legitimate CAPTCHA should not require a user to run
+          an arbitrary command on their own computer. He closed the page, deleted the
+          downloaded text file, disconnected the device from the network, and ran
+          antivirus and other security scans.
+        </p>
+<h3>Why this was suspicious</h3>
+<ul>
+<li>A verification page unexpectedly caused a file download.</li>
+<li>The page instructed the visitor to open a local command interface.</li>
+<li>The visitor was asked to paste clipboard contents and execute them.</li>
+<li>The requested action moved execution outside the browser's normal security boundary.</li>
+</ul>
+<div class="callout warning">
+<p><strong>Important distinction:</strong> The incident description records
+          that Erik closed the page after recognizing the suspicious instructions.
+          It does not establish that he executed the clipboard command. The later
+          sandbox work should therefore be understood as controlled analysis of the
+          malicious chain, not proof that the original device completed the infection.</p>
+</div>
+</section>
+<section id="sandbox">
+<span class="section-number">02 // Controlled Examination</span>
+<h2>Sandboxing the malicious blog</h2>
+<p>
+          The next step was to move the investigation away from the original user's
+          workstation and examine the suspicious content in a controlled environment.
+          The goal was to understand what the page attempted to make a visitor do,
+          identify the files and scripts involved, and follow the chain without
+          treating the live site as safe.
+        </p>
+<p>
+          The page's most important feature was not simply that it impersonated
+          Cloudflare. It attempted to turn a browser visit into a local execution
+          event. The fake verification prompt acted as social engineering: it gave
+          the visitor a familiar-looking reason to perform an unfamiliar and dangerous
+          action. The later ANY.RUN capture provides concrete network evidence that
+          the original article page loaded additional resources from infrastructure
+          outside the blog's own domain, including a Vercel-hosted application and
+          multiple domains associated with the wider delivery chain.
+        </p>
+<h3>What the page was designed to accomplish</h3>
+<ol>
+<li>Present a fake human-verification prompt to make the interaction appear routine.</li>
+<li>Cause a file named <code>cookies.txt</code> to be downloaded.</li>
+<li>Place or manipulate command text in the clipboard.</li>
+<li>Instruct the visitor to open a Windows command interface.</li>
+<li>Have the visitor paste and execute the command, starting the next stage.</li>
+</ol>
+<p>
+          This is commonly described as a ClickFix-style technique: rather than
+          exploiting the browser directly, the attacker presents a fake problem and
+          supplies a command that the victim is persuaded to run. The command is
+          executed by a trusted local utility, which can make the resulting activity
+          harder to distinguish from legitimate administrative or troubleshooting
+          behaviour.
+        </p>
+<div class="callout">
+<p><strong>Analyst takeaway:</strong> A browser page asking a user to open
+          Run, PowerShell, Command Prompt, or a terminal and paste a command should
+          be treated as malicious. CAPTCHA providers do not require users to execute
+          shell commands to prove they are human.</p>
+</div>
+</section>
+<section id="analysis">
+<span class="section-number">03 // Dynamic Analysis</span>
+<h2>What the ANY.RUN report actually recorded</h2>
+<p>
+          The uploaded ANY.RUN HTML report is the most useful source for validating
+          what happened during the browser-based portion of this investigation.
+          The task was analyzed on <strong>November 17, 2026 at 00:38:08</strong>
+          in a Windows 10 Professional 64-bit environment (build 19044). The
+          configured task duration was 60 seconds, networking was enabled, elevated
+          privileges were disabled, and the Heavy Evasion, MITM proxy, Fakenet,
+          and Tor-routing options were off.
+        </p>
+<p>
+          ANY.RUN's overall verdict was <strong>"No threats detected"</strong>.
+          Its Behavior Activities panel also showed no malicious indicators and no
+          suspicious indicators. That result must be read alongside the other report
+          sections: the sandbox still recorded a suspicious downloaded file, a set
+          of unusual third-party requests, and informational YARA/signature matches.
+          A clean verdict is not proof that the page or its infrastructure was benign;
+          it means the sandbox did not classify the observed activity as malicious
+          during this particular 60-second run.
+        </p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Sandbox field</th><th>Recorded result</th></tr></thead>
+<tbody>
+<tr><td>Analysis date</td><td>November 17, 2026 · 00:38:08</td></tr>
+<tr><td>Guest OS</td><td>Windows 10 Professional · 64-bit · build 19044</td></tr>
+<tr><td>Task duration</td><td>60 seconds</td></tr>
+<tr><td>Overall verdict</td><td>No threats detected</td></tr>
+<tr><td>Processes</td><td>186 total · 36 monitored · 0 classified malicious · 0 classified suspicious</td></tr>
+<tr><td>Network activity</td><td>98 HTTP(S) requests · 55 TCP/UDP connections · 67 DNS requests</td></tr>
+<tr><td>Registry activity</td><td>0 events (no reads, writes, or deletes recorded)</td></tr>
+<tr><td>File activity</td><td>0 executable files · 1 suspicious file · 3 text files</td></tr>
+</tbody>
+</table>
+</div>
+<h3>The process evidence: Chrome opened cookies.txt in Notepad</h3>
+<p>
+          The clearest process-level evidence was a Notepad instance launched as
+          a child of Chrome. ANY.RUN recorded PID <code>644</code> with the command:
+        </p>
+<pre><code>"C:\WINDOWS\system32\NOTEPAD.EXE" C:\Users\admin\Downloads\cookies.txt</code></pre>
+<p>
+          The parent process was <code>chrome.exe</code>. The process ran as the
+          sandbox user <code>admin</code> at Medium integrity, and its exit code
+          was 0. This confirms that the browser opened the downloaded text file
+          in Notepad. It does <strong>not</strong> show that the contents of the
+          file were executed. The report's process list contains no observed
+          <code>cmd.exe</code> or <code>powershell.exe</code> execution associated
+          with this chain, and the final PE payload was not recorded as a dropped
+          executable in this task.
+        </p>
+<p>
+          This distinction is important when correlating the sandbox with the
+          incident description. Erik reported that he stopped when the page asked
+          him to paste clipboard content into a command interface. The sandbox
+          shows the browser-to-Notepad file-opening behaviour, but does not prove
+          that the original user executed the clipboard command or that the
+          sandbox proceeded through every later stage of the infection chain.
+        </p>
+<h3>YARA and behaviour labels require context</h3>
+<p>
+          The report's informational activity list associated several Base64-related
+          signatures with <code>notepad.exe</code> PID 644. These included strings
+          corresponding to <code>OpenProcess</code>, <code>LoadLibrary</code>,
+          <code>GetProcAddress</code>, network access via PowerShell, text
+          manipulation, and reflection. The report also carried the tags
+          <code>susp-powershell</code> and <code>api-base64</code>.
+        </p>
+<p>
+          These are useful leads because they suggest that the downloaded text
+          contained encoded script-like or API-related content. However, the
+          process associated with those matches was Notepad, not a PowerShell
+          process. A YARA match against content associated with a file or process
+          is not, by itself, proof that the named API was called or that PowerShell
+          ran. In this case the matches should be treated as indicators for further
+          inspection of the file contents, not as confirmed execution events.
+        </p>
+<div class="callout warning">
+<p><strong>Key correction:</strong> The ANY.RUN task does not independently
+          demonstrate the complete batch → PowerShell → PE execution sequence.
+          That sequence is described in the team's wider investigation and
+          presentation. The sandbox report directly confirms the webpage visit,
+          the downloaded <code>cookies.txt</code> artefact, Notepad opening that
+          file, and the associated network requests. The later PSAG-Agent analysis
+          is a separate reverse-engineering stage and must not be represented as
+          a payload observed executing in this specific sandbox run.</p>
+</div>
+</section>
+<section id="chain">
+<span class="section-number">04 // Network &amp; File Evidence</span>
+<h2>What the browser retrieved</h2>
+<p>
+          The network telemetry is where the ANY.RUN report adds significant depth
+          to the incident. The browser fetched the original article and its normal
+          site assets, but it also contacted several unrelated domains. The most
+          notable requests were to a Vercel-hosted application, the
+          <code>token.ug</code> infrastructure, and two domains using a common
+          deployment path. Their presence gives the investigation concrete pivot
+          points beyond the initial blog URL.
+        </p>
+<h3>Third-party infrastructure observed in the capture</h3>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Domain / service</th><th>Observed request</th><th>Sandbox result</th></tr></thead>
+<tbody>
+<tr><td><code>dropper-crm.vercel.app</code></td><td><code>/api/widget/3a015014-4ecf-4733-9750-edd13bece3b4.js</code><br/><code>/api/modals/cloud-default-2/index_1.html</code><br/><code>/api/modals/cloud-default-2/logic.js</code><br/><code>/api/modals/cloud-default-2/Cloudflare.png</code></td><td>HTTP 200 responses; hosted JavaScript, HTML, and a Cloudflare-themed image were retrieved.</td></tr>
+<tr><td><code>1.token.ug</code></td><td><code>/1uumfod.php?</code></td><td>HTTP 200; 2.84 KB code response.</td></tr>
+<tr><td><code>claud.token.ug</code></td><td><code>/</code></td><td>HTTP 200; 10.7 KB web response.</td></tr>
+<tr><td><code>ntp.nexusvpn.cloud</code></td><td><code>/api/v1/deploy/1k5A9Ta-WFZ4LXuaG2pdVYNlYnPffP219fRi-HyWaFM/qehF_3c_0Pdp?wire=cookies&amp;iid=72a091d4-c79d-49ba-9116-9baff554f016&amp;t=65e43f9e6e4886a9f89c5c9d</code></td><td>HTTP 200; 11.7 KB text/data response.</td></tr>
+<tr><td><code>test.staticvpn.us</code></td><td><code>/api/v1/deploy/1k5A9Ta-WFZ4LXuaG2pdVYNlYnPffP219fRi-HyWaFM/qehF_3c_0Pdp?wire=fetch</code></td><td>HTTP 200; 311-byte code response.</td></tr>
+<tr><td><code>cookie-consent-gdpr.pages.dev</code></td><td><code>/consent.min.js</code></td><td>HTTP 403; request was blocked.</td></tr>
+</tbody>
+</table>
+</div>
+<p>
+          The report shows the Vercel resources being served from
+          <code>64.29.17.131</code>; DNS also returned <code>216.198.79.131</code>
+          for <code>dropper-crm.vercel.app</code>. The <code>token.ug</code>,
+          <code>nexusvpn.cloud</code>, and <code>staticvpn.us</code> hostnames
+          resolved through the Cloudflare addresses <code>188.114.96.3</code> and
+          <code>188.114.97.3</code> in this capture. Those IPs are shared edge
+          infrastructure, so they should not be treated as unique attribution to
+          the operator or physical host of the domains.
+        </p>
+<p>
+          A particularly useful correlation is the repeated deployment identifier
+          and path shared by <code>ntp.nexusvpn.cloud</code> and
+          <code>test.staticvpn.us</code>, while the query parameters differ
+          (<code>wire=cookies</code> versus <code>wire=fetch</code>). This is a
+          concrete infrastructure relationship in the captured URLs. It is a
+          stronger pivot than simply noting that both domains use privacy-oriented
+          or VPN-related naming, although ownership still requires independent
+          corroboration.
+        </p>
+<h3>Downloaded file inventory</h3>
+<p>
+          Chrome (PID <code>5952</code>) wrote three representations of the same
+          downloaded text/data object to the Downloads directory: the partial
+          download, a temporary file, and the final <code>cookies.txt</code> file.
+          All three carried the same hashes:
+        </p>
+<pre><code>File: cookies.txt
+MD5:    25047FD5E44AE1479105909082806D88
+SHA256: 75203857C3598B096546F486D320FDBF7B52BA04F065F0B09720524B490B0211</code></pre>
+<p>
+          The associated Windows <code>Zone.Identifier</code> alternate data stream
+          was also listed separately:
+        </p>
+<pre><code>File: cookies.txt:Zone.Identifier
+MD5:    FBCCF14D504B7B2DBCB5A5BDA75BD93B
+SHA256: EACD09517CE90D34BA562171D15AC40D302F0E691B439F91BE1B6406E25F5913</code></pre>
+<p>
+          The file activity summary recorded zero executable files, one suspicious
+          file, and three text files. The downloaded object was classified as
+          <code>text/data</code>, not as a Windows executable. This supports the
+          interpretation of <code>cookies.txt</code> as an initial lure or script
+          carrier, but the report alone does not establish the complete contents
+          or prove that those contents ran.
+        </p>
+<h3>Network detections versus malicious verdicts</h3>
+<p>
+          ANY.RUN listed 14 network detections. Most were informational entries
+          identifying Cloudflare CDN / Pages, jsDelivr, jQuery, Cloudflare Network
+          Error Logging, and Vercel infrastructure. The Vercel-related entries
+          included generic rules noting a commonly abused cloud-hosting service.
+          These are context and triage signals, not a verdict that every request
+          to those services is malicious. In this incident, the combination of
+          the fake verification flow, the downloaded file, and the specific
+          third-party resources is what makes the infrastructure worth investigating.
+        </p>
+<div class="callout info">
+<p><strong>Analyst tip:</strong> Separate shared hosting/CDN IPs from
+          domain-level evidence. Preserve full URLs, request paths, query strings,
+          response sizes, timestamps, and process IDs. A shared Cloudflare IP is
+          not a reliable block or attribution indicator on its own.</p>
+</div>
+</section>
+<section id="static">
+<span class="section-number">05 // Static Analysis</span>
+<h2>Reverse engineering the PSAG-Agent executable</h2>
+<p>
+          Once the Windows PE had been recovered, the investigation moved from
+          observing execution to examining the binary's internal structure. Ghidra
+          was used to inspect the executable, its decompiled functions, and its
+          symbol information.
+        </p>
+<p>
+          An important discovery was that the binary's symbols had not been stripped.
+          Function names remained available in the analysis view, exposing useful
+          clues about the program's internal organization and intended behaviour.
+          Instead of having to infer every function's purpose from raw assembly,
+          the analyst could use the available names as starting points and then
+          validate those interpretations against the decompiled code.
+        </p>
+<h3>The Defender detection label</h3>
+<p>
+          The executable was reported as being flagged by Windows Defender under
+          the label <code>Donut.c</code>. That result was useful as a detection
+          clue, but it should not be treated as definitive family attribution.
+          A detection name may describe a technique, a generic classification,
+          or a signature match. It does not prove that the file is a known build
+          of a particular malware family.
+        </p>
+<div class="callout warning">
+<p><strong>A signature match is not a family match.</strong> The presentation
+          emphasized that this build carried its own <code>PSAG-Agent</code> branding.
+          The executable needed to be examined on its own merits rather than
+          classified solely from the Defender label.</p>
+</div>
+<h3>Why unstripped symbols mattered</h3>
+<ul>
+<li>Function names provided immediate leads about the agent's capabilities.</li>
+<li>The Ghidra symbol tree made it easier to navigate the binary's structure.</li>
+<li>Decompiled functions could be correlated with behaviours observed during dynamic analysis.</li>
+<li>Static and dynamic findings could be used to validate each other rather than relying on a single source.</li>
+</ul>
+<p>
+          The reverse-engineering work was particularly valuable when the analysis
+          reached the agent's command-and-control implementation. The binary contained
+          enough structural information to identify the communication logic and
+          investigate how received commands were handled.
+        </p>
+</section>
+<section id="rat">
+<span class="section-number">06 // RAT Analysis</span>
+<h2>Breaking down PSAG-Agent's command and control</h2>
+<p>
+          Conrad Fitzgerald's reverse-engineering portion focused on the final
+          agent and its communication with attacker-controlled command-and-control
+          infrastructure. The presentation described HTTP-based communication,
+          JSON command data, and an encryption routine using a repeating XOR key.
+        </p>
+<h3>Communication overview</h3>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Property</th><th>Finding from the analysis</th></tr></thead>
+<tbody>
+<tr><td>Transport</td><td>HTTP communication to attacker C2 infrastructure.</td></tr>
+<tr><td>Command format</td><td>JSON delivered in encrypted form.</td></tr>
+<tr><td>Encryption</td><td>XOR using a repeating 32-byte key.</td></tr>
+<tr><td>Agent behaviour</td><td>Reverse-shell functionality and support for later-stage post-exploitation activity.</td></tr>
+<tr><td>Remote access</td><td>Hidden VNC functionality was identified in the presentation's capability summary.</td></tr>
+</tbody>
+</table>
+</div>
+<h3>Understanding the repeating XOR key</h3>
+<p>
+          XOR is a byte-wise operation. Each plaintext byte is combined with a key
+          byte to produce ciphertext. In a repeating-key implementation, the key
+          bytes are reused once the end of the key is reached. In simplified form:
+        </p>
+<pre><code>ciphertext[i] = plaintext[i] XOR key[i % 32]
+plaintext[i]  = ciphertext[i] XOR key[i % 32]</code></pre>
+<p>
+          The same operation reverses the transformation because XOR is
+          self-inverting: applying the same key to the ciphertext recovers the
+          original plaintext. In this case, the 32-byte repeating key was a
+          significant weakness in the communication design. It meant the
+          encryption routine could be understood and the key could be recovered
+          through static inspection or by observing the relevant cryptographic
+          operations during dynamic analysis.
+        </p>
+<p>
+          The presentation highlighted two practical approaches: recover the
+          static key from the binary, or use dynamic analysis and break on the
+          cryptographic functions to observe the key and data as the program
+          processes them. The latter can be faster when the relevant routines
+          and execution path are known.
+        </p>
+<h3>What the C2 channel enabled</h3>
+<p>
+          The encrypted JSON channel was not simply a heartbeat mechanism. It
+          provided a way for the remote operator to communicate commands to the
+          agent. The behaviours summarized during the presentation included
+          reverse-shell functionality, Hidden VNC, and additional post-exploitation
+          capabilities delivered through the agent's command structure.
+        </p>
+<p>
+          This is what made the final executable more than a basic downloader.
+          The earlier stages established execution and delivered the payload;
+          PSAG-Agent provided the remote-control component that could be used
+          after the initial foothold.
+        </p>
+<div class="callout">
+<p><strong>Analytical significance:</strong> The combination of readable
+          symbols and a static repeating XOR key reduced the effort required to
+          understand the agent. The key lesson was to combine static inspection
+          with runtime observation: the binary reveals how the protocol works,
+          while dynamic analysis can expose the actual values being processed.</p>
+</div>
+</section>
+<section id="infrastructure">
+<span class="section-number">07 // Infrastructure Pivoting</span>
+<h2>Looking beyond the first domain</h2>
+<p>
+          The infrastructure investigation did not stop at the initial redirect.
+          The presentation describes pivoting on the string
+          <code>allsweetuniverse</code> and the name <code>Shekar Orlow</code>.
+          Checks were made using services including HudsonRock, Sherlock, and
+          Have I Been Pwned, but those lookups did not return matches for
+          <code>allsweetuniverse</code>.
+        </p>
+<p>
+          A search for <code>Shekar Orlow</code> using DuckDuckGo surfaced another
+          domain using a <code>.us</code> top-level domain. The presentation notes
+          that this second domain shared the same registration date as the other
+          domain under investigation.
+        </p>
+<p>
+          A matching registration date can be a useful pivot for infrastructure
+          correlation, but it is not proof that two domains share an operator.
+          It should be treated as a lead and corroborated with additional evidence
+          such as DNS history, certificate data, hosting relationships, naming
+          patterns, and overlapping activity.
+        </p>
+<div class="callout warning">
+<p><strong>Attribution caution:</strong> The presentation records an
+          infrastructure lead, not a confirmed identity or actor attribution.
+          The available material does not establish who operated the domains or
+          whether the name discovered during the pivot identifies the malware
+          developer, infrastructure owner, or another party.</p>
+</div>
+</section>
+<section id="ioc">
+<span class="section-number">08 // Indicators of Compromise</span>
+<h2>Evidence to preserve and pivot on</h2>
+<p>
+          The following indicators are transcribed from the uploaded ANY.RUN
+          report. They describe what the sandbox observed; they are not all
+          independently confirmed malicious infrastructure. Reputation for the
+          listed third-party URLs was shown as unknown in the report, while the
+          shared CDN and common software services were separately marked
+          whitelisted or informational.
+        </p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Indicator</th><th>Type</th><th>Context</th></tr></thead>
+<tbody>
+<tr><td><code>www.coengoedegebure.com/buffer-overflow-attacks-explained/</code></td><td>URL</td><td>Original page loaded by Chrome.</td></tr>
+<tr><td><code>dropper-crm.vercel.app</code></td><td>Domain</td><td>Returned Cloudflare-themed image, widget JavaScript, modal HTML, and logic JavaScript.</td></tr>
+<tr><td><code>1.token.ug</code></td><td>Domain</td><td>Served <code>/1uumfod.php?</code>.</td></tr>
+<tr><td><code>claud.token.ug</code></td><td>Domain</td><td>Root page retrieved by Chrome.</td></tr>
+<tr><td><code>ntp.nexusvpn.cloud</code></td><td>Domain</td><td>Deployment endpoint with <code>wire=cookies</code>.</td></tr>
+<tr><td><code>test.staticvpn.us</code></td><td>Domain</td><td>Related deployment endpoint with <code>wire=fetch</code>.</td></tr>
+<tr><td><code>cookie-consent-gdpr.pages.dev</code></td><td>Domain</td><td>Consent script request returned HTTP 403.</td></tr>
+<tr><td><code>75203857C3598B096546F486D320FDBF7B52BA04F065F0B09720524B490B0211</code></td><td>SHA-256</td><td>Downloaded <code>cookies.txt</code> text/data object.</td></tr>
+<tr><td><code>EACD09517CE90D34BA562171D15AC40D302F0E691B439F91BE1B6406E25F5913</code></td><td>SHA-256</td><td><code>cookies.txt:Zone.Identifier</code> alternate data stream.</td></tr>
+<tr><td><code>64.29.17.131</code> / <code>216.198.79.131</code></td><td>IP addresses</td><td>DNS / request infrastructure for the Vercel-hosted application.</td></tr>
+<tr><td><code>188.114.96.3</code> / <code>188.114.97.3</code></td><td>IP addresses</td><td>Cloudflare edge addresses returned for several observed domains; shared infrastructure, not unique attribution.</td></tr>
+</tbody>
+</table>
+</div>
+<p>
+          The report's top-level SHA-256 value
+          <code>514B637508E17FD5B470AEDC7C33C10EBB2404B0A9217A96E1F27A0B9042459C</code>
+          identifies the analyzed URL/task object in the report metadata; because
+          the report lists no file MIME type or file information for that object,
+          it should not be presented as the hash of <code>PSAG-Agent</code> or
+          <code>cookies.txt</code>.
+        </p>
+</section>
+<section id="defense">
+<span class="section-number">09 // Detection &amp; Defense</span>
+<h2>Defending against the Run-dialog attack chain</h2>
+<p>
+          This incident illustrates why controls focused exclusively on browser
+          exploits are not enough. The attack used a webpage to persuade the user
+          to launch a local command. Defensive measures therefore need to address
+          script execution, process relationships, command history, user awareness,
+          and the final agent's network behaviour.
+        </p>
+<h3>Prevention</h3>
+<ul>
+<li>Restrict access to the Windows Run dialog through policy where it is not required for normal business activity.</li>
+<li>Use application control such as AppLocker or Windows Defender Application Control (WDAC) to limit untrusted script and executable launches.</li>
+<li>Apply least-privilege access so that user-launched processes do not automatically inherit administrative rights.</li>
+<li>Keep endpoint protection and operating-system security controls enabled and current.</li>
+</ul>
+<h3>Detection opportunities</h3>
+<ul>
+<li>Enable PowerShell Script Block Logging and review Event ID <code>4104</code> for suspicious script content.</li>
+<li>Monitor unusual process relationships, especially <code>explorer.exe</code> spawning <code>cmd.exe</code> or <code>powershell.exe</code> in unexpected contexts.</li>
+<li>Review Run dialog history, including the <code>RunMRU</code> registry location, where appropriate and permitted by policy.</li>
+<li>Correlate script execution with outbound requests to newly observed or suspicious domains.</li>
+<li>Investigate unexpected HTTP C2 traffic and encrypted JSON-like application data from unusual processes.</li>
+</ul>
+<h3>User awareness</h3>
+<ul>
+<li>Teach users that legitimate CAPTCHA challenges never ask them to paste commands into Run, PowerShell, Command Prompt, or a terminal.</li>
+<li>Show staff examples of fake verification pages and explain why clipboard instructions are a major warning sign.</li>
+<li>Make reporting suspicious pages straightforward and blame-free so users report an incident immediately.</li>
+</ul>
+<div class="callout success">
+<p><strong>Simple user rule:</strong> If a website asks you to open a command interface and paste something to verify that you are human, stop. Do not execute it. Report the page and preserve the details for investigation.</p>
+</div>
+</section>
+<section id="conclusion">
+<span class="section-number">10 // Conclusion</span>
+<h2>What this investigation demonstrates</h2>
+<p>
+          What initially appeared to be an ordinary educational link turned into
+          an investigation of a multi-stage malware delivery chain. The initial
+          page used a familiar Cloudflare-style verification prompt to create
+          trust, then attempted to persuade the visitor to run clipboard content.
+          The ANY.RUN report corroborated the browser's retrieval of external
+          resources and the download and opening of <code>cookies.txt</code>.
+          The team's subsequent investigation followed the wider batch and
+          PowerShell delivery chain, while the final Windows executable branded
+          PSAG-Agent was examined separately through reverse engineering.
+        </p>
+<p>
+          ANY.RUN provided a dynamic view of the browser visit, file download,
+          process activity, and network requests. It did not record the final
+          executable running in that task. Ghidra was used in the separate
+          follow-on analysis to inspect the recovered PSAG-Agent executable's
+          internal structure.
+          Conrad's analysis of the agent's C2 implementation showed how its
+          encrypted JSON commands used a repeating 32-byte XOR key. The presence
+          of unstripped symbols and the recoverable key made the agent substantially
+          easier to understand than a fully stripped binary using a stronger,
+          correctly implemented encryption design.
+        </p>
+<p>
+          The broader lesson is that modern attacks do not always need a software
+          vulnerability. When browser exploitation becomes more difficult,
+          attackers can target the user's trust in familiar interfaces and
+          everyday workflows. In this case, the fake CAPTCHA was not just a
+          visual disguise; it was the mechanism used to move execution from the
+          browser into the operating system.
+        </p>
+<ul>
+<li>The initial access technique relied on social engineering rather than a demonstrated browser exploit.</li>
+<li>Following the network retrieval path was more useful than getting lost in decoy script operations.</li>
+<li>A Defender signature label should not be treated as definitive malware-family attribution.</li>
+<li>Unstripped symbols can expose valuable internal program structure.</li>
+<li>A static repeating XOR key can make supposedly encrypted C2 traffic recoverable.</li>
+<li>Dynamic and static analysis are most effective when their findings are correlated.</li>
+</ul>
+</section>
+<section id="references">
+<span class="section-number">11 // References</span>
+<h2>Investigation resources</h2>
+<div class="resource-list">
+<a href="https://any.run/report/1e10bbbb-96dd-4898-b801-b271aa0f4f56/summary/html" rel="noopener" target="_blank">
+<strong>ANY.RUN sandbox report</strong>
+<span>Uploaded HTML report: process activity, downloaded-file hashes, HTTP requests, DNS lookups, connections, and sandbox verdict.</span>
+</a>
+<a href="https://www.youtube.com/watch?v=5Eu3XIIJbho&amp;t=2238s" rel="noopener" target="_blank">
+<strong>From Exploit Kits to Run Dialogs: Reverse Engineering PSAG-Agent</strong>
+<span>Presentation by Nicholas McClure and Conrad Fitzgerald.</span>
+</a>
+<a href="https://www.coengoedegebure.com/buffer-overflow-attacks-explained" rel="noopener" target="_blank">
+<strong>Original blog URL involved in the incident</strong>
+<span>Educational article that the student initially attempted to visit.</span>
+</a>
+</div>
+<p class="figure-note">
+          This writeup is based on the incident description and the supplied
+          presentation. The ANY.RUN report and presentation video are linked above.
+          Before publication, add the exact process names, timestamps, file hashes,
+          network indicators, and screenshots directly from the full sandbox report
+          wherever those details are available. Do not infer missing IOCs from
+          the high-level presentation summary.
+        </p>
+</section>
+</article>
+</main>
+</body>
+</html>
